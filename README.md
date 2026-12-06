@@ -74,6 +74,14 @@ Changing band restarts the hotspot, so phones drop for about 5–15 seconds and
 reconnect by themselves. That is why moving *up* to 5 GHz only happens while
 nothing is playing. Live numbers: `http://192.168.137.1:8000/status`.
 
+If the hotspot will not start on 5 GHz, the server goes back to 2.4 GHz by
+itself (about 15 s) and stops trying 5 GHz until it is restarted. This happens
+with Intel WiFi cards (AX200/AX201/AX210…) when the laptop's WiFi is not
+connected to any network, for example when the internet comes over Ethernet
+or USB: Intel only starts a 5 GHz signal after it has seen a nearby 5 GHz
+network that tells it the country. Windows still lists 5 GHz as supported.
+Connect the laptop's WiFi to a 5 GHz network to make 5 GHz hotspot work.
+
 Use `--band 2.4` or `--band 5` to pin a band, or `--band off` to leave the
 hotspot settings alone. Needs Windows 11 and a WiFi adapter that supports
 5 GHz hotspot (the status page lists the supported bands).

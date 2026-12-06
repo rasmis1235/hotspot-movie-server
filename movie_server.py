@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlparse
 from xml.sax.saxutils import escape as xesc, quoteattr
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 VIDEO_EXT = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".webm", ".wmv",
              ".flv", ".ts", ".m2ts", ".mpg", ".mpeg", ".3gp"}
 SUB_EXT = {".srt", ".vtt", ".ass", ".ssa", ".sub"}
@@ -385,16 +385,40 @@ try {
   $m = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($p)
   $want = '__BAND__'
   $msg = ''
+  $failed = $false
+  function SetBand($b) {
+    $cfg = $m.GetCurrentAccessPointConfiguration()
+    $cfg.Band = [Windows.Networking.NetworkOperators.TetheringWiFiBand]::$b
+    Act $m.ConfigureAccessPointAsync($cfg)
+  }
+  function Restart {
+    # Windows turns the hotspot off when its settings change; start it again.
+    if ("$($m.TetheringOperationalState)" -eq 'On') { [void](Op $m.StopTetheringAsync()); Start-Sleep -Milliseconds 800 }
+    $res = $null
+    for ($i = 0; $i -lt 3; $i++) {
+      $res = Op $m.StartTetheringAsync()
+      if ("$($res.Status)" -eq 'Success') { break }
+      Start-Sleep -Seconds 2
+    }
+    $res
+  }
   if ($want) {
-    $c = $m.GetCurrentAccessPointConfiguration()
-    if ("$($c.Band)" -ne $want) {
-      $c.Band = [Windows.Networking.NetworkOperators.TetheringWiFiBand]::$want
-      Act $m.ConfigureAccessPointAsync($c)
-      if ("$($m.TetheringOperationalState)" -eq 'On') {
-        [void](Op $m.StopTetheringAsync())
-        Start-Sleep -Milliseconds 800
-        $r = Op $m.StartTetheringAsync()
-        $msg = "$($r.Status) $($r.AdditionalErrorMessage)".Trim()
+    $old = "$($m.GetCurrentAccessPointConfiguration().Band)"
+    $wasOn = "$($m.TetheringOperationalState)" -ne 'Off'
+    if ($old -ne $want) {
+      SetBand $want
+      if ($wasOn) {
+        $r = Restart
+        if ("$($r.Status)" -ne 'Success') {
+          # The adapter claims the band but cannot start on it (for example an
+          # Intel card that may not start 5 GHz until it has seen a 5 GHz
+          # network). Go back to the band that worked.
+          $failed = $true
+          $msg = "$($r.Status) $($r.AdditionalErrorMessage)".Trim()
+          SetBand $old
+          $r2 = Restart
+          $msg += "; back on $old`: $($r2.Status)"
+        }
       }
     }
   }
@@ -402,7 +426,7 @@ try {
   $sup = @('TwoPointFourGigahertz', 'FiveGigahertz', 'SixGigahertz') | ? { $c.IsBandSupported([Windows.Networking.NetworkOperators.TetheringWiFiBand]::$_) }
   $cl = @(foreach ($x in $m.GetTetheringClients()) { @{ mac = "$($x.MacAddress)"; names = @($x.HostNames | % { "$($_.DisplayName)" }) } })
   @{ ok = $true; state = "$($m.TetheringOperationalState)"; band = "$($c.Band)"; ssid = "$($c.Ssid)";
-     supported = @($sup); clients = $cl; msg = $msg } | ConvertTo-Json -Depth 4 -Compress
+     supported = @($sup); clients = $cl; msg = $msg; failed = $failed } | ConvertTo-Json -Depth 4 -Compress
 } catch { @{ ok = $false; error = "$_" } | ConvertTo-Json -Compress }
 """
 
@@ -478,6 +502,7 @@ class BandManager(threading.Thread):
         self.weak_since = None
         self.strong_since = None
         self.events = deque(maxlen=20)
+        self.unusable = set()             # bands that failed to start
 
     def log(self, text):
         line = f"{time.strftime('%H:%M:%S')} {text}"
@@ -497,8 +522,7 @@ class BandManager(threading.Thread):
 
     def switch(self, target, why):
         name = BANDS[target]
-        if name not in (self.status.get("supported") or []):
-            self.log(f"{target} GHz not supported by this WiFi adapter")
+        if name not in (self.status.get("supported") or []) or name in self.unusable:
             return False
         self.log(f"switching hotspot to {target} GHz: {why}")
         st = hotspot(name)
@@ -510,6 +534,14 @@ class BandManager(threading.Thread):
             with self.lock:
                 self.status = st
                 self.ips = client_ips(st)
+            if st.get("failed"):
+                self.unusable.add(name)
+                self.log(f"hotspot would not start on {target} GHz ({st.get('msg')}); "
+                         f"staying on {BAND_NAMES.get(st.get('band'), st.get('band'))} "
+                         "for this session")
+                if SSDP:
+                    SSDP.rejoin()
+                return False
             self.log(f"hotspot now {BAND_NAMES.get(st.get('band'), st.get('band'))}"
                      + (f" ({st['msg']})" if st.get("msg") else ""))
             if SSDP:
@@ -523,7 +555,8 @@ class BandManager(threading.Thread):
             st = dict(self.status)
         return {"mode": self.mode, "band": BAND_NAMES.get(st.get("band"), st.get("band")),
                 "state": st.get("state"), "ssid": st.get("ssid"),
-                "supported": [BAND_NAMES.get(b, b) for b in st.get("supported") or []],
+                "supported": [BAND_NAMES.get(b, b) for b in st.get("supported") or []
+                              if b not in self.unusable],
                 "events": list(self.events)}
 
     def run(self):
