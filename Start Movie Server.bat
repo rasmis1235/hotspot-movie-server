@@ -11,6 +11,8 @@ REM Name shown in VLC "Local Network". Leave empty for "Movies on <computer>".
 set "SERVER_NAME="
 REM Turn on Windows Mobile Hotspot automatically (1 = yes, 0 = no)
 set "AUTO_HOTSPOT=1"
+REM Hotspot WiFi band: auto (5 GHz when close, 2.4 GHz when far), 2.4, 5, or off
+set "BAND=auto"
 REM ============================================
 
 if not "%~1"=="" set "MOVIE_FOLDER=%~1"
@@ -58,8 +60,8 @@ if "%NEED_FW%"=="1" (
 timeout /t 2 /nobreak >nul
 echo.
 if "%SERVER_NAME%"=="" (
-  %PY% "%~dp0movie_server.py" "%MOVIE_FOLDER%" --port %PORT%
+  %PY% "%~dp0movie_server.py" "%MOVIE_FOLDER%" --port %PORT% --band %BAND%
 ) else (
-  %PY% "%~dp0movie_server.py" "%MOVIE_FOLDER%" --port %PORT% --name "%SERVER_NAME%"
+  %PY% "%~dp0movie_server.py" "%MOVIE_FOLDER%" --port %PORT% --band %BAND% --name "%SERVER_NAME%"
 )
 pause

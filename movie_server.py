@@ -11,33 +11,58 @@ pure Python 3 standard library.
   * VLC playlist  http://<laptop-ip>:8000/playlist.m3u
   * DLNA / UPnP   shows up by itself in VLC "Local Network", smart TVs, Kodi...
 
+  * Status        http://<laptop-ip>:8000/status  (hotspot band, link quality)
+
+Streaming adapts by itself: chunk size grows or shrinks with how fast the
+phone takes data, the disk is read ahead while the network sends, and on
+Windows Mobile Hotspot the WiFi band follows the phone: 5 GHz when it is close
+(faster), 2.4 GHz when it is far (longer range).
+
 Usage:
   python movie_server.py [FOLDER] [--port 8000] [--name "Movies"] [--no-dlna]
+                         [--band auto|2.4|5|off]
 
 FOLDER defaults to the folder this script is in.
 """
 
 import argparse
+import base64
+import ctypes
 import html
+import json
 import mimetypes
 import os
+import queue
 import random
 import socket
+import subprocess
 import sys
 import threading
 import time
 import uuid
 import xml.etree.ElementTree as ET
+from collections import deque
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlparse
 from xml.sax.saxutils import escape as xesc, quoteattr
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 VIDEO_EXT = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".webm", ".wmv",
              ".flv", ".ts", ".m2ts", ".mpg", ".mpeg", ".3gp"}
 SUB_EXT = {".srt", ".vtt", ".ass", ".ssa", ".sub"}
-CHUNK = 1024 * 1024
+
+# Adaptive streaming: chunk size moves between these as the phone speeds up
+# or slows down. Small chunks keep seeking snappy, big ones keep 4K fed.
+CHUNK_MIN = 64 * 1024
+CHUNK_START = 256 * 1024
+CHUNK_MAX = 4 * 1024 * 1024
+PREFETCH = 4                      # chunks read ahead from disk per stream
+SNDBUF = 4 * 1024 * 1024          # socket send buffer
+IDLE_TIMEOUT = 120                # close idle keep-alive connections (s)
+
+# A phone that hangs up mid-request (seek, pause, app closed) is normal.
+QUIET_ERRORS = (ConnectionError, TimeoutError, socket.timeout)
 
 mimetypes.add_type("video/x-matroska", ".mkv")
 mimetypes.add_type("video/mp2t", ".ts")
@@ -52,9 +77,11 @@ class Config:
     name = "Movies"
     udn = ""
     dlna = True
+    band = "off"
 
 
 CFG = Config()
+SSDP = None  # the running SSDPServer, if any
 
 
 # --------------------------------------------------------------------------
@@ -193,6 +220,391 @@ def ip_towards(remote_ip):
     except OSError:
         ips = local_ips()
         return ips[0] if ips else "127.0.0.1"
+
+
+# --------------------------------------------------------------------------
+# Live statistics: what each phone is pulling, and how good its link is
+# --------------------------------------------------------------------------
+
+class ClientStats:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.samples = deque()      # (time, bytes) of the last few seconds
+        self.total = 0
+        self.last_send = 0.0
+        self.streams = 0            # open video responses
+        self.chunk = CHUNK_START
+        # link quality from ICMP bursts: (sent, received, [rtts]), ~30 s
+        self.rounds = deque(maxlen=8)
+
+    def sent(self, n, chunk):
+        now = time.monotonic()
+        with self.lock:
+            self.total += n
+            self.last_send = now
+            self.chunk = chunk
+            self.samples.append((now, n))
+            while self.samples and now - self.samples[0][0] > 5:
+                self.samples.popleft()
+
+    def rate(self):
+        """Bytes per second over the last 5 seconds."""
+        now = time.monotonic()
+        with self.lock:
+            return sum(n for t, n in self.samples if now - t <= 5) / 5
+
+    def loss(self):
+        sent = sum(r[0] for r in self.rounds)
+        return 1 - sum(r[1] for r in self.rounds) / sent if sent else None
+
+    def rtt(self):
+        """Round-trip floor (25th percentile). Phones in WiFi power save
+        answer some pings 100-300 ms late even at arm's length; the floor
+        ignores those and rises only when the radio link itself is slow."""
+        vals = sorted(v for r in self.rounds for v in r[2])
+        return vals[len(vals) // 4] if vals else None
+
+    def quality(self):
+        """'strong', 'ok', 'weak' or 'unknown' from recent ICMP rounds."""
+        if len(self.rounds) < 3:
+            return "unknown"
+        loss, rtt = self.loss(), self.rtt()
+        if rtt is None or loss >= 0.15 or rtt >= 40:
+            return "weak"
+        if loss <= 0.05 and rtt <= 6:
+            return "strong"
+        return "ok"
+
+    def summary(self):
+        loss, rtt = self.loss(), self.rtt()
+        return {"quality": self.quality(),
+                "rtt_ms": None if rtt is None else round(rtt, 1),
+                "loss_pct": None if loss is None else round(loss * 100, 1),
+                "rate_mbps": round(self.rate() * 8 / 1e6, 1),
+                "chunk_kb": self.chunk // 1024,
+                "streams": self.streams,
+                "sent_mb": round(self.total / 1e6, 1)}
+
+
+class Stats:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.clients = {}
+
+    def client(self, ip):
+        with self.lock:
+            c = self.clients.get(ip)
+            if c is None:
+                c = self.clients[ip] = ClientStats()
+            return c
+
+    def idle_for(self):
+        """Seconds since any phone last received video data."""
+        with self.lock:
+            last = max((c.last_send for c in self.clients.values()), default=0.0)
+            busy = any(c.streams for c in self.clients.values())
+        return 0.0 if busy and time.monotonic() - last < 5 else time.monotonic() - last
+
+
+STATS = Stats()
+
+
+# --- ICMP echo without admin rights (Windows iphlpapi) ----------------------
+
+class _IpOptions(ctypes.Structure):
+    _fields_ = [("Ttl", ctypes.c_ubyte), ("Tos", ctypes.c_ubyte),
+                ("Flags", ctypes.c_ubyte), ("OptionsSize", ctypes.c_ubyte),
+                ("OptionsData", ctypes.c_void_p)]
+
+
+class _EchoReply(ctypes.Structure):
+    _fields_ = [("Address", ctypes.c_ulong), ("Status", ctypes.c_ulong),
+                ("RoundTripTime", ctypes.c_ulong), ("DataSize", ctypes.c_ushort),
+                ("Reserved", ctypes.c_ushort), ("Data", ctypes.c_void_p),
+                ("Options", _IpOptions)]
+
+
+class Pinger:
+    def __init__(self):
+        self.ok = False
+        if os.name != "nt":
+            return
+        try:
+            api = ctypes.WinDLL("iphlpapi")
+            api.IcmpCreateFile.restype = ctypes.c_void_p
+            api.IcmpSendEcho.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p,
+                                         ctypes.c_ushort, ctypes.c_void_p, ctypes.c_void_p,
+                                         ctypes.c_ulong, ctypes.c_ulong]
+            api.IcmpSendEcho.restype = ctypes.c_ulong
+            self.api = api
+            self.handle = api.IcmpCreateFile()
+            self.payload = ctypes.create_string_buffer(b"hotspot-movie-server" * 2)
+            self.ok = bool(self.handle) and self.handle != ctypes.c_void_p(-1).value
+        except (OSError, AttributeError):
+            self.ok = False
+
+    def ping(self, ip, timeout_ms=300):
+        """Round trip time in ms, or None if no reply."""
+        size = len(self.payload) - 1
+        buf = ctypes.create_string_buffer(ctypes.sizeof(_EchoReply) + size + 64)
+        dest = int.from_bytes(socket.inet_aton(ip), "little")
+        n = self.api.IcmpSendEcho(self.handle, dest, self.payload, size, None,
+                                  buf, len(buf), timeout_ms)
+        if not n:
+            return None
+        reply = _EchoReply.from_buffer(buf)
+        return float(reply.RoundTripTime) if reply.Status == 0 else None
+
+    def burst(self, ip, count=10):
+        """A short burst: the first echo wakes the phone's WiFi from power
+        save, the rest measure the link. Returns (sent, received, [rtts])."""
+        self.ping(ip, 500)
+        rtts = [r for r in (self.ping(ip, 500) for _ in range(count)) if r is not None]
+        return count, len(rtts), rtts
+
+
+# --- Windows Mobile Hotspot control (WinRT through Windows PowerShell) ------
+
+BANDS = {"2.4": "TwoPointFourGigahertz", "5": "FiveGigahertz", "6": "SixGigahertz"}
+BAND_NAMES = {"TwoPointFourGigahertz": "2.4 GHz", "FiveGigahertz": "5 GHz",
+              "SixGigahertz": "6 GHz", "Auto": "Auto"}
+
+PS_HOTSPOT = r"""
+$ErrorActionPreference = 'Stop'
+try {
+  Add-Type -AssemblyName System.Runtime.WindowsRuntime
+  $ext = [System.WindowsRuntimeSystemExtensions].GetMethods() | ? { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 }
+  $opM = ($ext | ? { $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+  $actM = ($ext | ? { $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction' })[0]
+  [void][Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]
+  [void][Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]
+  function Op($o) { $t = $opM.MakeGenericMethod([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult]).Invoke($null, @($o)); [void]$t.Wait(30000); $t.Result }
+  function Act($a) { $t = $actM.Invoke($null, @($a)); [void]$t.Wait(30000) }
+  $p = [Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile()
+  if (-not $p) { $p = [Windows.Networking.Connectivity.NetworkInformation]::GetConnectionProfiles() | Select-Object -First 1 }
+  $m = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($p)
+  $want = '__BAND__'
+  $msg = ''
+  if ($want) {
+    $c = $m.GetCurrentAccessPointConfiguration()
+    if ("$($c.Band)" -ne $want) {
+      $c.Band = [Windows.Networking.NetworkOperators.TetheringWiFiBand]::$want
+      Act $m.ConfigureAccessPointAsync($c)
+      if ("$($m.TetheringOperationalState)" -eq 'On') {
+        [void](Op $m.StopTetheringAsync())
+        Start-Sleep -Milliseconds 800
+        $r = Op $m.StartTetheringAsync()
+        $msg = "$($r.Status) $($r.AdditionalErrorMessage)".Trim()
+      }
+    }
+  }
+  $c = $m.GetCurrentAccessPointConfiguration()
+  $sup = @('TwoPointFourGigahertz', 'FiveGigahertz', 'SixGigahertz') | ? { $c.IsBandSupported([Windows.Networking.NetworkOperators.TetheringWiFiBand]::$_) }
+  $cl = @(foreach ($x in $m.GetTetheringClients()) { @{ mac = "$($x.MacAddress)"; names = @($x.HostNames | % { "$($_.DisplayName)" }) } })
+  @{ ok = $true; state = "$($m.TetheringOperationalState)"; band = "$($c.Band)"; ssid = "$($c.Ssid)";
+     supported = @($sup); clients = $cl; msg = $msg } | ConvertTo-Json -Depth 4 -Compress
+} catch { @{ ok = $false; error = "$_" } | ConvertTo-Json -Compress }
+"""
+
+
+def hotspot(band=""):
+    """Read the Windows Mobile Hotspot state; with band, switch to it first
+    (connected phones drop for a few seconds and reconnect by themselves)."""
+    if os.name != "nt":
+        return {"ok": False, "error": "Mobile Hotspot control needs Windows"}
+    script = PS_HOTSPOT.replace("__BAND__", band)
+    enc = base64.b64encode(script.encode("utf-16-le")).decode()
+    try:
+        out = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-EncodedCommand", enc],
+            capture_output=True, text=True, timeout=90,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        lines = [ln for ln in out.stdout.strip().splitlines() if ln.startswith("{")]
+        return json.loads(lines[-1]) if lines else {"ok": False, "error": out.stderr.strip()[:200]}
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        return {"ok": False, "error": str(e)}
+
+
+def client_ips(status):
+    ips = []
+    for c in status.get("clients") or []:
+        for n in c.get("names") or []:
+            try:
+                socket.inet_aton(n)
+                if n.count(".") == 3:
+                    ips.append(n)
+            except OSError:
+                pass
+    return ips
+
+
+class BandManager(threading.Thread):
+    """Keeps the hotspot on the best band for where the phones are.
+
+    5 GHz is faster but reaches less far; 2.4 GHz goes through walls. Every few
+    seconds each connected phone gets a short ICMP burst. Then:
+      * on 5 GHz, if any phone stays weak (loss >= 15 % or RTT floor >= 40 ms)
+        for 30 s, drop to 2.4 GHz right away - playback is already stuttering;
+      * on 2.4 GHz, if every phone stays strong (loss <= 5 %, RTT floor <= 6 ms)
+        for 2 min and nothing is playing, try 5 GHz. If a phone does not come
+        back or is weak on 5 GHz, go back to 2.4 GHz and wait longer
+        (10 min, 20, 40 ... up to 2 h) before trying again.
+    Switching restarts the hotspot, so phones drop for ~5-15 s; upgrades
+    therefore only happen while nothing is streaming.
+    """
+
+    PROBE_EVERY = 4
+    STATUS_EVERY = 15
+    WEAK_FOR = 30
+    STRONG_FOR = 120
+    IDLE_FOR = 20
+    MIN_GAP = 120
+    TRIAL = 120
+    RECONNECT = 60
+    clock = staticmethod(time.monotonic)
+
+    def __init__(self, mode):
+        super().__init__(daemon=True)
+        self.mode = mode                  # "auto", "2.4", "5"
+        self.pinger = Pinger()
+        self.status = {}
+        self.ips = []
+        self.lock = threading.Lock()
+        self.last_switch = 0.0
+        self.backoff = 600
+        self.next_upgrade = 0.0
+        self.trial = None                 # time a 5 GHz trial started
+        self.weak_since = None
+        self.strong_since = None
+        self.events = deque(maxlen=20)
+
+    def log(self, text):
+        line = f"{time.strftime('%H:%M:%S')} {text}"
+        self.events.append(line)
+        print(f" [BAND] {line}")
+
+    def band(self):
+        return self.status.get("band", "")
+
+    def refresh(self):
+        st = hotspot()
+        if st.get("ok"):
+            with self.lock:
+                self.status = st
+                self.ips = client_ips(st)
+        return st
+
+    def switch(self, target, why):
+        name = BANDS[target]
+        if name not in (self.status.get("supported") or []):
+            self.log(f"{target} GHz not supported by this WiFi adapter")
+            return False
+        self.log(f"switching hotspot to {target} GHz: {why}")
+        st = hotspot(name)
+        self.last_switch = self.clock()
+        self.weak_since = self.strong_since = None
+        for c in list(STATS.clients.values()):
+            c.rounds.clear()          # old link numbers belong to the old band
+        if st.get("ok"):
+            with self.lock:
+                self.status = st
+                self.ips = client_ips(st)
+            self.log(f"hotspot now {BAND_NAMES.get(st.get('band'), st.get('band'))}"
+                     + (f" ({st['msg']})" if st.get("msg") else ""))
+            if SSDP:
+                SSDP.rejoin()
+            return True
+        self.log(f"switch failed: {st.get('error')}")
+        return False
+
+    def snapshot(self):
+        with self.lock:
+            st = dict(self.status)
+        return {"mode": self.mode, "band": BAND_NAMES.get(st.get("band"), st.get("band")),
+                "state": st.get("state"), "ssid": st.get("ssid"),
+                "supported": [BAND_NAMES.get(b, b) for b in st.get("supported") or []],
+                "events": list(self.events)}
+
+    def run(self):
+        st = self.refresh()
+        if not st.get("ok"):
+            print(f" [BAND] Hotspot band control off: {st.get('error', 'not available')}")
+            return
+        print(f" [BAND] Hotspot {st.get('state')}, band "
+              f"{BAND_NAMES.get(st.get('band'), st.get('band'))}, mode {self.mode}")
+        if self.mode in BANDS and st.get("band") != BANDS[self.mode]:
+            self.switch(self.mode, "set by --band")
+        if not self.pinger.ok:
+            print(" [BAND] ICMP not available; link quality will not be measured.")
+        last_status = self.clock()
+        while True:
+            time.sleep(self.PROBE_EVERY)
+            now = self.clock()
+            if now - last_status >= self.STATUS_EVERY:
+                self.refresh()
+                last_status = now
+            with self.lock:
+                ips = list(self.ips)
+            if self.pinger.ok:
+                for ip in ips:
+                    STATS.client(ip).rounds.append(self.pinger.burst(ip))
+            if self.mode == "auto" and self.status.get("state") == "On":
+                try:
+                    self.decide(ips, now)
+                except Exception as e:  # never let a decision bug stop serving
+                    self.log(f"decision error: {e}")
+
+    def decide(self, ips, now):
+        band = self.band()
+        on_5 = band in ("FiveGigahertz", "SixGigahertz", "Auto")
+
+        # A 5 GHz trial: did the phones come back, and are they happy?
+        if self.trial is not None:
+            age = now - self.trial
+            if not ips and age >= self.RECONNECT:
+                self.trial = None
+                self.fail_upgrade(now, "no phone reconnected on 5 GHz")
+                return
+            if age >= self.TRIAL:
+                self.trial = None
+                self.backoff = 600
+                self.log("5 GHz trial passed; staying on 5 GHz")
+
+        if not ips:
+            self.weak_since = self.strong_since = None
+            return
+        quals = [STATS.client(ip).quality() for ip in ips]
+        if "unknown" in quals:
+            return
+        weak = "weak" in quals
+        strong = all(q == "strong" for q in quals)
+        self.weak_since = (self.weak_since or now) if weak else None
+        self.strong_since = (self.strong_since or now) if strong else None
+
+        if on_5 and weak:
+            if self.trial is not None and now - self.trial >= 20:
+                self.trial = None
+                self.fail_upgrade(now, "phone weak on 5 GHz")
+            elif now - self.weak_since >= self.WEAK_FOR and now - self.last_switch >= 30:
+                self.switch("2.4", "weak link on 5 GHz (phone far away)")
+                self.next_upgrade = now + self.backoff
+            return
+
+        if (not on_5 and strong and now - self.strong_since >= self.STRONG_FOR
+                and now >= self.next_upgrade and now - self.last_switch >= self.MIN_GAP
+                and STATS.idle_for() >= self.IDLE_FOR):
+            if self.switch("5", "strong link and nothing playing (phone close)"):
+                self.trial = now
+
+    def fail_upgrade(self, now, why):
+        self.switch("2.4", why)
+        self.next_upgrade = now + self.backoff
+        self.log(f"next 5 GHz try in {self.backoff // 60} min")
+        self.backoff = min(self.backoff * 2, 7200)
+
+
+BAND = None  # the running BandManager, if any
 
 
 # --------------------------------------------------------------------------
@@ -444,6 +856,12 @@ class SSDPServer(threading.Thread):
             except OSError:
                 pass
 
+    def rejoin(self):
+        """After the hotspot restarts its interface comes back fresh."""
+        self.joined.clear()
+        self.join_groups()
+        self.notify()
+
     def notify(self, nts="ssdp:alive"):
         for ip in local_ips():
             try:
@@ -535,9 +953,54 @@ class SSDPServer(threading.Thread):
 # HTTP server
 # --------------------------------------------------------------------------
 
+def status_info():
+    with STATS.lock:
+        clients = {ip: c.summary() for ip, c in STATS.clients.items()}
+    return {"version": VERSION,
+            "hotspot": BAND.snapshot() if BAND else {"mode": "off"},
+            "clients": clients}
+
+
+def status_line():
+    """One human line for the web page."""
+    if not BAND:
+        return ""
+    snap = BAND.snapshot()
+    parts = [f"Hotspot <b>{html.escape(str(snap.get('band')))}</b> "
+             f"(band: {html.escape(snap['mode'])})"]
+    for ip, c in status_info()["clients"].items():
+        if c["rtt_ms"] is not None:
+            parts.append(f"{html.escape(ip)}: link {c['quality']}, "
+                         f"{c['rtt_ms']:g} ms, {c['loss_pct']:g}% loss")
+    return " &middot; ".join(parts) + ' &middot; <a href="/status" style="color:#ffb74d">details</a>'
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 64
+
+    def handle_error(self, request, client_address):
+        # Phones drop connections all the time (seek, pause, screen off,
+        # hotspot band switch). That is not an error worth a traceback.
+        if isinstance(sys.exc_info()[1], QUIET_ERRORS):
+            return
+        super().handle_error(request, client_address)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = f"HotspotMovieServer/{VERSION}"
+    timeout = IDLE_TIMEOUT
+
+    def setup(self):
+        super().setup()
+        for level, opt, val in ((socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
+                                (socket.SOL_SOCKET, socket.SO_SNDBUF, SNDBUF),
+                                (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)):
+            try:
+                self.connection.setsockopt(level, opt, val)
+            except OSError:
+                pass
 
     def log_message(self, fmt, *args):
         # Log page hits and new plays only, not every seek / DLNA call.
@@ -571,6 +1034,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_text(self.index_page(), "text/html; charset=utf-8")
         if path in ("/playlist.m3u", "/playlist.m3u8"):
             return self.send_text(self.playlist(), "audio/x-mpegurl; charset=utf-8")
+        if path == "/status":
+            return self.send_text(json.dumps(status_info(), indent=2),
+                                  "application/json; charset=utf-8",
+                                  extra={"Cache-Control": "no-store"})
         if path.startswith("/v/"):
             return self.send_file(path[3:])
         if CFG.dlna:
@@ -676,6 +1143,9 @@ class Handler(BaseHTTPRequestHandler):
         body = "".join(items) or "<li>No movies found in the folder.</li>"
         dlna_tip = (f"<br>Or in VLC open <b>Local Network</b> and pick <b>{html.escape(CFG.name)}</b> "
                     "(no password needed)." if CFG.dlna else "")
+        band = status_line()
+        if band:
+            dlna_tip += f"<br>{band}"
         return f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -753,19 +1223,72 @@ function copy(t, el) {{
         self.end_headers()
         if self.command == "HEAD":
             return
+        self.stream(full, start, length)
 
+    def stream(self, full, start, length):
+        """Send a byte range with disk read-ahead and adaptive chunk size.
+
+        A reader thread keeps a few chunks ready so the disk and the WiFi work
+        at the same time. The chunk doubles while the phone swallows data
+        quickly (fewer syscalls, full speed for 4K) and halves when sends
+        start to block (the phone is far or its buffer is full), so a seek
+        never waits behind megabytes of stale data.
+        """
+        stats = STATS.client(self.client_address[0])
+        size = [stats.chunk]
+        q = queue.Queue(maxsize=PREFETCH)
+        stop = threading.Event()
+
+        def put(item):
+            while not stop.is_set():
+                try:
+                    q.put(item, timeout=0.5)
+                    return
+                except queue.Full:
+                    pass
+
+        def reader():
+            try:
+                with open(full, "rb", buffering=0) as f:
+                    f.seek(start)
+                    left = length
+                    while left > 0 and not stop.is_set():
+                        buf = f.read(min(size[0], left))
+                        if not buf:
+                            break
+                        left -= len(buf)
+                        put(buf)
+            except OSError:
+                pass
+            finally:
+                put(None)
+
+        threading.Thread(target=reader, daemon=True).start()
+        with stats.lock:
+            stats.streams += 1
+        sent = 0
         try:
-            with open(full, "rb") as f:
-                f.seek(start)
-                remaining = length
-                while remaining > 0:
-                    buf = f.read(min(CHUNK, remaining))
-                    if not buf:
-                        break
-                    self.wfile.write(buf)
-                    remaining -= len(buf)
-        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
-            pass  # player seeked or closed
+            while True:
+                buf = q.get()
+                if buf is None:
+                    break
+                t0 = time.perf_counter()
+                self.connection.sendall(buf)
+                dt = time.perf_counter() - t0
+                sent += len(buf)
+                if dt < 0.03 and size[0] < CHUNK_MAX:
+                    size[0] *= 2
+                elif dt > 0.25 and size[0] > CHUNK_MIN:
+                    size[0] //= 2
+                stats.sent(len(buf), size[0])
+        except QUIET_ERRORS:
+            self.close_connection = True   # player seeked, paused or left
+        finally:
+            stop.set()
+            with stats.lock:
+                stats.streams -= 1
+        if sent < length:
+            self.close_connection = True   # short body: never reuse the socket
 
 
 # --------------------------------------------------------------------------
@@ -786,6 +1309,11 @@ def main():
     ap.add_argument("-n", "--name", default=None,
                     help='name shown in VLC Local Network (default "Movies on <computer>")')
     ap.add_argument("--no-dlna", action="store_true", help="turn off DLNA / Local Network discovery")
+    ap.add_argument("--band", choices=["auto", "2.4", "5", "off"],
+                    default="auto" if os.name == "nt" else "off",
+                    help="Windows Mobile Hotspot WiFi band: auto = 5 GHz when the phone is "
+                         "close, 2.4 GHz when it is far (default on Windows); 2.4 or 5 = fixed; "
+                         "off = leave the hotspot alone")
     args = ap.parse_args()
 
     CFG.root = os.path.realpath(os.path.expanduser(args.folder.strip('"')))
@@ -796,19 +1324,23 @@ def main():
     CFG.name = args.name or f"Movies on {host}"
     CFG.udn = str(uuid.uuid5(uuid.NAMESPACE_URL, f"hotspot-movie-server:{host}:{CFG.root}"))
     CFG.dlna = not args.no_dlna
+    CFG.band = args.band
 
     if os.name == "nt":
-        ThreadingHTTPServer.allow_reuse_address = False  # fail loudly if the port is taken
+        Server.allow_reuse_address = False  # fail loudly if the port is taken
     try:
-        server = ThreadingHTTPServer(("0.0.0.0", CFG.port), Handler)
+        server = Server(("0.0.0.0", CFG.port), Handler)
     except OSError as e:
         sys.exit(f"Cannot use port {CFG.port}: {e}\nIs the server already running? Try --port 8080")
-    server.daemon_threads = True
 
+    global SSDP, BAND
     ssdp = None
     if CFG.dlna:
-        ssdp = SSDPServer()
+        ssdp = SSDP = SSDPServer()
         ssdp.start()
+    if CFG.band != "off":
+        BAND = BandManager(CFG.band)
+        BAND.start()
 
     videos = list_videos()
     print("=" * 62)
@@ -829,6 +1361,8 @@ def main():
         print("   (Windows hotspot not detected - its address is usually 192.168.137.1)")
     if CFG.dlna:
         print(f"   DLNA     : VLC > Local Network > \"{CFG.name}\"")
+    if main_ip:
+        print(f"   Status   : http://{main_ip}:{CFG.port}/status")
     others = [ip for ip in ips if ip != main_ip]
     if others:
         print("\n Other addresses on this computer:")
